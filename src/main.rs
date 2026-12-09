@@ -26,7 +26,9 @@ use tracing_subscriber::FmtSubscriber;
 
 use app::App;
 use broker::BrokerKind;
-use config::{Config, MqttConfig, MqttServerConfig, NatsConfig, CONFIG_BACKUP_LIMIT};
+use config::{
+    Config, MqttConfig, MqttServerConfig, NatsConfig, CONFIG_BACKUP_LIMIT, DEFAULT_MAX_PACKET_SIZE,
+};
 use mqtt::{MqttClient, MqttEvent};
 use nats::NatsClient;
 
@@ -151,6 +153,7 @@ fn run_config_wizard(config_path: &PathBuf) -> Result<Config> {
         },
         subscribe_qos: 1,
         keep_alive_secs,
+        max_packet_size: DEFAULT_MAX_PACKET_SIZE,
         mqtt_version: 3,
         clean_session: true,
         lwt_topic: None,

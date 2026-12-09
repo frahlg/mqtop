@@ -7,7 +7,9 @@ use anyhow::{anyhow, Context, Result};
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::broker::BrokerKind;
-use crate::config::{Config, MqttServerConfig, NatsServerConfig, CONFIG_BACKUP_LIMIT};
+use crate::config::{
+    Config, MqttServerConfig, NatsServerConfig, CONFIG_BACKUP_LIMIT, DEFAULT_MAX_PACKET_SIZE,
+};
 use crate::mqtt::{ConnectionState, MqttEvent, MqttMessage};
 use crate::persistence::{Bookmark, UserData};
 use crate::state::metric_tracker::topic_matches;
@@ -2235,6 +2237,17 @@ impl App {
             .unwrap_or(1)
             .min(2); // Clamp to 0-2
         let lwt_qos: u8 = self.server_edit.lwt_qos.trim().parse().unwrap_or(0).min(2);
+        // Not editable in the UI: keep the value from config.toml when editing
+        let max_packet_size = if self.server_edit.is_new {
+            DEFAULT_MAX_PACKET_SIZE
+        } else {
+            self.config
+                .mqtt
+                .servers
+                .get(self.server_edit.index)
+                .map(|s| s.max_packet_size)
+                .unwrap_or(DEFAULT_MAX_PACKET_SIZE)
+        };
 
         let server = MqttServerConfig {
             name: self.server_edit.name.trim().to_string(),
@@ -2276,6 +2289,7 @@ impl App {
             },
             subscribe_qos,
             keep_alive_secs,
+            max_packet_size,
             mqtt_version: 3, // MQTT 5.0 not yet implemented
             clean_session: self.server_edit.clean_session,
             lwt_topic: if self.server_edit.lwt_topic.trim().is_empty() {

@@ -80,6 +80,12 @@ subscribe_topic = "#"
 # Broker will disconnect if no packets received within 1.5x this interval
 keep_alive_secs = 30
 
+# Maximum MQTT packet size in bytes (default: 16 MiB, max: 268435455)
+# A larger incoming message makes the connection drop. If the message is
+# retained, this repeats on every reconnect, so raise this if you see
+# "Message too large" errors.
+# max_packet_size = 16777216
+
 # ============================================================================
 # Session Options
 # ============================================================================

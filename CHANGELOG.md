@@ -127,6 +127,10 @@ Bookmark Edit Dialog:
 - Footer hints now show `B:Bookmarks` in normal mode
 - Publish dialog footer now shows `Ctrl+S:Save Bookmark`
 
+### Fixed
+
+- Messages larger than 1 MiB no longer cause an endless reconnect loop. The MQTT packet size limit was hard-coded to 1 MiB; it now defaults to 16 MiB and can be set per server with `max_packet_size` (bytes). If a message is still too large, the error names its size, the limit, and the setting to change. (#7)
+
 ### Technical Details
 
 **New Files:**

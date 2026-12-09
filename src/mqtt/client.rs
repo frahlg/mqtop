@@ -3,7 +3,8 @@
 use anyhow::{Context, Result};
 use rumqttc::tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 use rumqttc::{
-    AsyncClient, Event, LastWill, MqttOptions, Packet, QoS, TlsConfiguration, Transport,
+    AsyncClient, ConnectionError, Event, LastWill, MqttOptions, Packet, QoS, StateError,
+    TlsConfiguration, Transport,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use tracing::{debug, error, info, warn};
 use crate::config::MqttServerConfig;
 use crate::mqtt::message::MqttMessage;
 use crate::mqtt::resilience::{BackoffStrategy, ConnectionHealth};
+use crate::state::Stats;
 
 /// Connection state
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,8 +95,9 @@ impl MqttClient {
         // Increase capacity for high-throughput scenarios
         mqttoptions.set_inflight(100);
 
-        // Increase max packet size for large payloads (default is 10KB, set to 1MB)
-        mqttoptions.set_max_packet_size(1024 * 1024, 1024 * 1024);
+        // rumqttc defaults to 10 KiB. A larger incoming packet is a fatal error
+        // that drops the connection, so use the configured limit.
+        mqttoptions.set_max_packet_size(config.max_packet_size, config.max_packet_size);
 
         let (client, mut eventloop) = AsyncClient::new(mqttoptions, 1000);
 
@@ -109,6 +112,7 @@ impl MqttClient {
         let client_clone = client.clone();
         let use_exact_client_id = config.use_exact_client_id;
         let keep_alive_secs = config.keep_alive_secs;
+        let max_packet_size = config.max_packet_size;
 
         // Spawn the event loop handler
         tokio::spawn(async move {
@@ -162,7 +166,7 @@ impl MqttClient {
                         }
                     }
                     Err(e) => {
-                        let error_str = format!("{:?}", e);
+                        let error_str = describe_connection_error(&e, max_packet_size);
                         error!("MQTT connection error: {}", error_str);
 
                         let mut health = health_clone.write().await;
@@ -376,6 +380,24 @@ impl MqttClient {
     }
 }
 
+/// Format a connection error for the log and the UI.
+/// An oversized packet gets a hint: if the message is retained, the broker
+/// resends it on every reconnect and the error repeats until the limit is raised.
+fn describe_connection_error(err: &ConnectionError, max_packet_size: usize) -> String {
+    match err {
+        ConnectionError::MqttState(StateError::Deserialization(
+            rumqttc::mqttbytes::Error::PayloadSizeLimitExceeded(size),
+        )) => format!(
+            "Message too large: {} > max {} (max_packet_size = {} bytes). \
+             Raise max_packet_size in config.toml or narrow subscribe_topic",
+            Stats::format_bytes(*size as u64),
+            Stats::format_bytes(max_packet_size as u64),
+            max_packet_size
+        ),
+        other => format!("{:?}", other),
+    }
+}
+
 /// Certificate verifier that accepts any certificate (INSECURE - for testing only)
 #[derive(Debug)]
 struct InsecureCertVerifier;
@@ -423,5 +445,134 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
             rustls::SignatureScheme::RSA_PSS_SHA512,
             rustls::SignatureScheme::ED25519,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_MAX_PACKET_SIZE;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn test_config(port: u16, max_packet_size: usize) -> MqttServerConfig {
+        let toml = format!(
+            "name = \"test\"\nhost = \"127.0.0.1\"\nport = {}\nclient_id = \"mqtop-test\"\nmax_packet_size = {}\n",
+            port, max_packet_size
+        );
+        toml::from_str(&toml).unwrap()
+    }
+
+    /// Read one MQTT packet, return (first header byte, body)
+    async fn read_packet(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let byte1 = stream.read_u8().await.unwrap();
+        let mut len = 0usize;
+        let mut shift = 0;
+        loop {
+            let b = stream.read_u8().await.unwrap();
+            len |= ((b & 0x7f) as usize) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.unwrap();
+        (byte1, body)
+    }
+
+    fn encode_len(mut len: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (len % 128) as u8;
+            len /= 128;
+            if len > 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if len == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Minimal broker: accept CONNECT, ack SUBSCRIBE, then send one retained
+    /// QoS 0 message with `payload_len` bytes.
+    async fn fake_broker_with_retained(payload_len: usize) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (connect, _) = read_packet(&mut stream).await;
+            assert_eq!(connect >> 4, 1, "expected CONNECT");
+            stream.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+
+            let (subscribe, body) = read_packet(&mut stream).await;
+            assert_eq!(subscribe >> 4, 8, "expected SUBSCRIBE");
+            stream
+                .write_all(&[0x90, 0x03, body[0], body[1], 0x01])
+                .await
+                .unwrap();
+
+            let topic = b"test/large";
+            let mut publish = vec![0x31]; // PUBLISH, QoS 0, retain
+            encode_len(2 + topic.len() + payload_len, &mut publish);
+            publish.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+            publish.extend_from_slice(topic);
+            publish.resize(publish.len() + payload_len, b'x');
+            stream.write_all(&publish).await.unwrap();
+
+            // Keep the connection open until the client goes away
+            let mut buf = [0u8; 1024];
+            while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn receives_message_larger_than_1_mib_with_default_limit() {
+        let payload_len = 2 * 1024 * 1024;
+        let port = fake_broker_with_retained(payload_len).await;
+        let config = test_config(port, DEFAULT_MAX_PACKET_SIZE);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _client = MqttClient::connect(config, tx).await.unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await.expect("event channel closed") {
+                    MqttEvent::Message(msg) => break msg,
+                    MqttEvent::Error(err) => panic!("unexpected error: {}", err),
+                    MqttEvent::StateChange(_) => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for message");
+
+        assert_eq!(received.topic, "test/large");
+        assert_eq!(received.payload_size(), payload_len);
+        assert!(received.retain);
+    }
+
+    #[tokio::test]
+    async fn oversized_message_reports_clear_error() {
+        let port = fake_broker_with_retained(2 * 1024 * 1024).await;
+        let config = test_config(port, 1024 * 1024);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _client = MqttClient::connect(config, tx).await.unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await.expect("event channel closed") {
+                    MqttEvent::Error(err) => break err,
+                    MqttEvent::Message(_) => panic!("oversized message should not arrive"),
+                    MqttEvent::StateChange(_) => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for error");
+
+        assert!(err.starts_with("Message too large: 2.00 MB > max 1.00 MB"));
+        assert!(err.contains("max_packet_size = 1048576 bytes"));
     }
 }
