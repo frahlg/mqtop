@@ -139,6 +139,10 @@ pub struct MqttServerConfig {
     pub subscribe_qos: u8,
     #[serde(default = "default_keep_alive")]
     pub keep_alive_secs: u64,
+    /// Maximum MQTT packet size in bytes (incoming and outgoing).
+    /// A larger incoming packet makes the client drop the connection.
+    #[serde(default = "default_max_packet_size")]
+    pub max_packet_size: usize,
     /// MQTT protocol version (3 = 3.1.1, 5 = 5.0)
     #[serde(default = "default_mqtt_version")]
     pub mqtt_version: u8,
@@ -203,6 +207,16 @@ fn default_nats_subscribe_subject() -> String {
 
 fn default_keep_alive() -> u64 {
     30
+}
+
+/// Default MQTT max packet size: 16 MiB
+pub const DEFAULT_MAX_PACKET_SIZE: usize = 16 * 1024 * 1024;
+
+/// Largest packet MQTT 3.1.1 can encode (max "remaining length"), ~256 MiB
+pub const MQTT_MAX_PACKET_SIZE_LIMIT: usize = 268_435_455;
+
+fn default_max_packet_size() -> usize {
+    DEFAULT_MAX_PACKET_SIZE
 }
 
 fn default_qos() -> u8 {
@@ -396,6 +410,13 @@ impl Config {
                     server.name
                 );
             }
+            if server.max_packet_size == 0 || server.max_packet_size > MQTT_MAX_PACKET_SIZE_LIMIT {
+                bail!(
+                    "MQTT max_packet_size must be between 1 and {} bytes (server: {})",
+                    MQTT_MAX_PACKET_SIZE_LIMIT,
+                    server.name
+                );
+            }
         }
         Ok(())
     }
@@ -534,5 +555,39 @@ impl NatsServerConfig {
 
     pub fn get_token(&self) -> &str {
         self.token.as_deref().unwrap_or("")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with_server(server_extra: &str) -> Result<Config> {
+        let toml = format!(
+            "[mqtt]\nactive_server = \"test\"\n\n[[mqtt.servers]]\nname = \"test\"\nhost = \"localhost\"\nclient_id = \"mqtop\"\n{}",
+            server_extra
+        );
+        let config: Config = toml::from_str(&toml)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn max_packet_size_defaults_to_16_mib() {
+        let config = config_with_server("").unwrap();
+        assert_eq!(config.mqtt.servers[0].max_packet_size, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn max_packet_size_can_be_configured() {
+        let config = config_with_server("max_packet_size = 67108864").unwrap();
+        assert_eq!(config.mqtt.servers[0].max_packet_size, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn max_packet_size_out_of_range_is_rejected() {
+        assert!(config_with_server("max_packet_size = 0").is_err());
+        assert!(config_with_server("max_packet_size = 268435456").is_err());
+        assert!(config_with_server("max_packet_size = 268435455").is_ok());
     }
 }
